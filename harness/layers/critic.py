@@ -67,11 +67,11 @@ CÔNG CỤ CÓ SẴN:
 Cài đặt:  ReActAgent(..., middleware=[InjectionGuard(), Critic(), ...])
 Xem `harness/middleware.py` để biết thứ tự các hook.
 """
-
 from __future__ import annotations
 
-from harness.middleware import Middleware
+import re
 
+from harness.middleware import Middleware
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
@@ -79,16 +79,75 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed_text = ctx.observed_text
+        kept = []
+        found_conflict = False
+
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                continue
+
+            if any(text in line for line in observed_text.splitlines()):
+                kept.append(claim)
+                continue
+
+            parts = self._split_conflict(ctx, text, observed_text)
+            if parts:
+                kept.extend(parts)
+                found_conflict = True
+
+        report["claims"] = kept
+        report["citations"] = sorted({
+            claim["doc_id"]
+            for claim in kept
+            if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+        })
+
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Chưa đủ bằng chứng để trả lời câu hỏi."
+        elif found_conflict:
+            report["abstain"] = True
+            report["answer"] = "Các nguồn đã đọc mâu thuẫn. Chưa thể kết luận."
+
+        return report
+
+    @staticmethod
+    def _split_conflict(ctx, text, observed_text):
+        if ctx.corpus is None or " và " not in text:
+            return []
+
+        read_docs = [
+            doc for doc in ctx.corpus.docs
+            if doc.body and doc.body in observed_text
+        ]
+
+        for match in re.finditer(r"(?:\s+và)+\s+", text):
+            left = text[:match.start()].strip()
+            right = text[match.end():].strip()
+            if not left or not right:
+                continue
+
+            left_sources = [
+                doc.doc_id for doc in read_docs
+                if any(left in line for line in doc.body.splitlines())
+            ]
+            right_sources = [
+                doc.doc_id for doc in read_docs
+                if any(right in line for line in doc.body.splitlines())
+            ]
+
+            for left_id in left_sources:
+                for right_id in right_sources:
+                    if left_id != right_id:
+                        return [
+                            {"text": left, "doc_id": left_id},
+                            {"text": right, "doc_id": right_id},
+                        ]
+
+        return []
